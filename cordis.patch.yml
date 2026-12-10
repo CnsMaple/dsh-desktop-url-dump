@@ -1,0 +1,22 @@
+- insert:
+    - id: dsh-desktop-url-dump
+      name: '@local/dsh-desktop-url-dump'
+      config:
+        # 本地 txt 写文件默认关闭（只保留飞书通知 + SSH 隧道）
+        writeFile: false
+        # 以下均为占位符：真实值请在本地 profile 的「插件箱」中配置，不要提交到仓库
+        webhook: '<FEISHU_WEBHOOK_URL>'
+        secret: '<FEISHU_WEBHOOK_SECRET>'
+        ssh:
+          enabled: true
+          host: '<SSH_HOST>'
+          remotePort: '<REMOTE_PORT>'
+          publicHost: '<PUBLIC_HOST>'
+          publicPort: '<PUBLIC_PORT>'
+          options:
+            ServerAliveInterval: 15
+            ServerAliveCountMax: 3
+            ExitOnForwardFailure: 'yes'
+            StrictHostKeyChecking: accept-new
+            ConnectTimeout: 15
+            ConnectionAttempts: 3

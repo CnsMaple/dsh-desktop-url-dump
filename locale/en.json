@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Desktop URL dump",
+    "description": "Builds an SSH reverse tunnel for the desktop Web GUI and notifies a Feishu webhook with the public and local endpoints."
+  }
+}

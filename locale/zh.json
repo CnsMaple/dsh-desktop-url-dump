@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "桌面 URL 输出",
+    "description": "为桌面 Web GUI 建立 SSH 反向隧道，并把公网与本地端点发送到飞书通知。"
+  }
+}
