@@ -28,16 +28,12 @@ HTML responses also get `Cache-Control: no-store` so a browser cannot keep a sta
 Each successful publish posts one plain-text message:
 
 ```text
-url: http://127.0.0.1:17002/
-ip: 127.0.0.1
-port: 17002
+port: <random port>
 token: <token>
-localIp: <LOCAL_HOST>
-localPort: <LOCAL_PORT>
-localUrl: http://<LOCAL_HOST>:<LOCAL_PORT>/?token=<token>
+url: http://127.0.0.1:<random port>/?token=<token>
 ```
 
-`url` / `ip` / `port` are the fixed token-free endpoint. `token` / `localIp` / `localPort` / `localUrl` describe the Web server's real random port before the proxy.
+Just the Web server's real (random) port, its token, and the complete local URL.
 
 ## Configuration
 

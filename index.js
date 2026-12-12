@@ -42,22 +42,14 @@ function buildForwardUrl(localUrl, forwardCfg) {
   return `http://${host}:${port}/`;
 }
 
-async function sendFeishu(forwardUrl, token, localUrl, webhook, secret) {
+async function sendFeishu(localUrl, token, webhook, secret) {
   if (!webhook) return;
-  const f = new URL(forwardUrl);
-  const ip = f.hostname;
-  const port = f.port || (f.protocol === 'https:' ? '443' : '80');
   const local = new URL(localUrl);
-  const localIp = local.hostname;
   const localPort = local.port || (local.protocol === 'https:' ? '443' : '80');
   const text = [
-    'url: ' + forwardUrl,
-    'ip: ' + ip,
-    'port: ' + port,
+    'port: ' + localPort,
     'token: ' + token,
-    'localIp: ' + localIp,
-    'localPort: ' + localPort,
-    'localUrl: ' + localUrl,
+    'url: ' + localUrl,
   ].join('\n');
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };
   if (secret) {
@@ -282,7 +274,7 @@ export function apply(ctx, config) {
     const saved = await loadNotifyConfig();
     const webhook = webhookFromCfg || process.env.DSHGO_FEISHU_WEBHOOK || saved.webhook || '';
     const secret = secretFromCfg || process.env.DSHGO_FEISHU_SECRET || saved.secret || '';
-    try { await sendFeishu(forwardUrl, token, localUrl, webhook, secret); console.log('[dsh-desktop-url-dump] feishu notified'); }
+    try { await sendFeishu(localUrl, token, webhook, secret); console.log('[dsh-desktop-url-dump] feishu notified'); }
     catch (e) { console.error('[dsh-desktop-url-dump] feishu failed: ' + e.message); }
   };
 
