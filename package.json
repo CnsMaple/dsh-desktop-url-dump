@@ -8,6 +8,6 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "tools/find-dsh-url.ps1"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

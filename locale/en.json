@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Desktop URL dump",
-    "description": "Builds an SSH reverse tunnel for the desktop Web GUI and notifies a Feishu webhook with the public and local endpoints."
+    "description": "Runs a local auto-login proxy on a fixed port for the desktop Web GUI (no token needed), and notifies a Feishu webhook with the token URL."
   }
 }

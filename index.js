@@ -3,6 +3,8 @@ import { join, dirname } from 'node:path';
 import { promises as fs } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
 
 export const name = 'dsh-desktop-url-dump';
 export const inject = ['webServer'];
@@ -10,8 +12,8 @@ export const inject = ['webServer'];
 const defaultFile = () => join(homedir(), '.dsh', 'dsh-desktop-url-dump', 'desktop-url.txt');
 const notifyFile = () => join(homedir(), '.dsh', 'dsh-desktop-url-dump', 'notify.json');
 const scanner = () => join(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'tools', 'find-dsh-url.ps1');
-const defaultSshLog = () => join(homedir(), '.dsh', 'dsh-desktop-url-dump', 'plugin-tunnel.log');
-const SSH_EXE = 'C:\\Windows\\System32\\OpenSSH\\ssh.exe';
+const defaultForwardLog = () => join(homedir(), '.dsh', 'dsh-desktop-url-dump', 'plugin-forward.log');
+const DEFAULT_FORWARD_PORT = 17002;
 
 async function atomicWrite(file, value) {
   await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -28,31 +30,34 @@ async function loadNotifyConfig() {
   }
 }
 
-function toPublicUrl(url, sshCfg) {
-  const u = new URL(url);
-  if (sshCfg.publicHost) u.hostname = sshCfg.publicHost;
-  if (sshCfg.publicPort) u.port = String(sshCfg.publicPort);
-  u.protocol = 'https:';
-  return u.href;
+function hostForDisplay(host) {
+  if (!host || host === '0.0.0.0' || host === '::' || host === '::0') return '127.0.0.1';
+  return host;
 }
 
-async function sendFeishu(url, webhook, secret, sshCfg) {
+// 免密钥入口：固定端口上直接给不带 token 的地址（转发层会自动登录）。
+function buildForwardUrl(localUrl, forwardCfg) {
+  const host = forwardCfg.displayHost || hostForDisplay(forwardCfg.host);
+  const port = Number(forwardCfg.port) || DEFAULT_FORWARD_PORT;
+  return `http://${host}:${port}/`;
+}
+
+async function sendFeishu(forwardUrl, token, localUrl, webhook, secret) {
   if (!webhook) return;
-  const local = new URL(url);
+  const f = new URL(forwardUrl);
+  const ip = f.hostname;
+  const port = f.port || (f.protocol === 'https:' ? '443' : '80');
+  const local = new URL(localUrl);
   const localIp = local.hostname;
   const localPort = local.port || (local.protocol === 'https:' ? '443' : '80');
-  const publicUrl = toPublicUrl(url, sshCfg || {});
-  const pu = new URL(publicUrl);
-  const token = pu.searchParams.get('token') ?? '';
-  const publicIp = pu.hostname;
-  const publicPort = pu.port || (pu.protocol === 'https:' ? '443' : '80');
   const text = [
-    'url: ' + publicUrl,
-    'ip: ' + publicIp,
-    'port: ' + publicPort,
+    'url: ' + forwardUrl,
+    'ip: ' + ip,
+    'port: ' + port,
     'token: ' + token,
     'localIp: ' + localIp,
     'localPort: ' + localPort,
+    'localUrl: ' + localUrl,
   ].join('\n');
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };
   if (secret) {
@@ -86,15 +91,31 @@ async function scanUrl() {
   });
 }
 
-class TunnelManager {
+// 用 token 换取该 origin 的登录 cookie。
+async function fetchAuthCookies(targetPort, token) {
+  const url = `http://127.0.0.1:${targetPort}/?token=${encodeURIComponent(token)}`;
+  const resp = await fetch(url, { redirect: 'manual' });
+  const h = resp.headers;
+  const raw = (h && typeof h.getSetCookie === 'function') ? h.getSetCookie() : [h.get('set-cookie')].filter(Boolean);
+  return raw.map((c) => String(c).split(';')[0]);
+}
+
+// 自动登录反代：监听固定本地端口，把每条 HTTP/WebSocket 请求转发到桌面随机端口，
+// 并自动注入登录 cookie，使任何客户端直接访问都处于已登录状态（无需 token）。
+class AutoAuthForwarder {
   constructor(cfg, logFile) {
-    this.cfg = cfg;
+    this.cfg = cfg || {};
+    this.host = this.cfg.host || '127.0.0.1';
+    this.port = Number(this.cfg.port) || DEFAULT_FORWARD_PORT;
     this.logFile = logFile;
-    this.child = null;
-    this.localPort = null;
+    this.server = null;
+    this.targetPort = null;
+    this.token = '';
+    this.authCookies = [];
+    this.pending = Promise.resolve();
     this.retry = 0;
-    this.stopped = false;
     this.retryTimer = null;
+    this.stopped = false;
   }
 
   async log(msg) {
@@ -103,49 +124,115 @@ class TunnelManager {
     try { await fs.appendFile(this.logFile, line, 'utf8'); } catch {}
   }
 
-  argsFor(localPort) {
-    const c = this.cfg;
-    const args = ['-N'];
-    if (c.user) args.push('-l', c.user);
-    if (c.identityFile) args.push('-i', c.identityFile);
-    const opts = c.options || {};
-    for (const [k, v] of Object.entries(opts)) args.push('-o', k + '=' + v);
-    args.push('-o', 'BatchMode=yes');
-    args.push('-R', '127.0.0.1:' + c.remotePort + ':127.0.0.1:' + localPort);
-    args.push(c.host);
-    return args;
+  ensure(targetPort, token) {
+    if (this.stopped || !targetPort) return;
+    const nextPort = Number(targetPort);
+    if (!Number.isFinite(nextPort) || nextPort <= 0) return;
+    const nextToken = token || '';
+    const changed = this.targetPort !== nextPort || (nextToken && nextToken !== this.token) || !this.server;
+    this.targetPort = nextPort;
+    if (nextToken) this.token = nextToken;
+    if (changed) void this.prepare();
   }
 
-  ensure(localPort) {
-    if (this.stopped || !localPort) return;
-    if (this.localPort === localPort && this.child && !this.child.killed) return;
-    this.stopChild();
-    this.localPort = localPort;
-    this.retry = 0;
-    this.spawn();
-  }
-
-  spawn() {
-    const args = this.argsFor(this.localPort);
-    void this.log('spawn: ' + SSH_EXE + ' ' + args.join(' '));
-    let child;
-    try {
-      child = spawn(SSH_EXE, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e) {
-      void this.log('spawn error: ' + e.message);
-      this.scheduleRetry();
-      return;
-    }
-    this.child = child;
-    child.stdout.on('data', (d) => void this.log('stdout: ' + String(d).trim()));
-    child.stderr.on('data', (d) => void this.log('stderr: ' + String(d).trim()));
-    child.on('error', (e) => { void this.log('error: ' + e.message); this.scheduleRetry(); });
-    child.on('close', (code, signal) => {
-      if (this.child === child) this.child = null;
+  prepare() {
+    this.pending = this.pending.then(async () => {
       if (this.stopped) return;
-      void this.log('closed code=' + code + ' signal=' + signal);
-      this.scheduleRetry();
+      if (this.token) {
+        try {
+          this.authCookies = await fetchAuthCookies(this.targetPort, this.token);
+          await this.log('auth cookie refreshed (' + this.authCookies.length + ') for 127.0.0.1:' + this.targetPort);
+        } catch (e) {
+          await this.log('login failed: ' + (e && e.message ? e.message : String(e)));
+        }
+      }
+      if (this.stopped) return;
+      if (!this.server) this.start();
+    }).catch((e) => this.log('prepare error: ' + (e && e.message ? e.message : String(e))));
+    return this.pending;
+  }
+
+  buildCookie(incoming) {
+    const map = new Map();
+    if (incoming) {
+      for (const part of String(incoming).split(';')) {
+        const i = part.indexOf('=');
+        if (i > 0) map.set(part.slice(0, i).trim(), part.slice(i + 1));
+      }
+    }
+    for (const c of this.authCookies) {
+      const i = c.indexOf('=');
+      if (i > 0) map.set(c.slice(0, i).trim(), c.slice(i + 1));
+    }
+    return Array.from(map, ([k, v]) => k + '=' + v).join('; ');
+  }
+
+  upstreamHeaders(req) {
+    const headers = Object.assign({}, req.headers);
+    const origin = 'http://127.0.0.1:' + this.targetPort;
+    headers.host = '127.0.0.1:' + this.targetPort;
+    if (headers.origin) headers.origin = origin;
+    if (headers.referer) headers.referer = String(headers.referer).replace(/^https?:\/\/[^/]+/, origin);
+    if (headers['sec-fetch-site']) headers['sec-fetch-site'] = 'same-origin';
+    const cookie = this.buildCookie(req.headers.cookie);
+    if (cookie) headers.cookie = cookie; else delete headers.cookie;
+    return headers;
+  }
+
+  start() {
+    const server = createHttpServer((req, res) => this.proxy(req, res, false));
+    server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head));
+    server.on('error', (e) => {
+      void this.log('server error: ' + (e && e.message ? e.message : String(e)));
+      if (e && e.code === 'EADDRINUSE') {
+        this.server = null;
+        try { server.close(); } catch {}
+        this.scheduleRetry();
+      }
     });
+    server.on('listening', () => {
+      this.retry = 0;
+      void this.log('listening ' + this.host + ':' + this.port + ' (auto-login) -> 127.0.0.1:' + this.targetPort);
+    });
+    this.server = server;
+    try { server.listen(this.port, this.host); }
+    catch (e) { void this.log('listen throw: ' + (e && e.message ? e.message : String(e))); this.server = null; this.scheduleRetry(); }
+  }
+
+  proxy(req, res, retried) {
+    const headers = this.upstreamHeaders(req);
+    const up = httpRequest({ host: '127.0.0.1', port: this.targetPort, method: req.method, path: req.url, headers }, (upRes) => {
+      if (upRes.statusCode === 401 && !retried && this.token) {
+        upRes.resume();
+        this.authCookies = [];
+        this.prepare().then(() => this.proxy(req, res, true)).catch(() => { try { res.writeHead(502); } catch {} res.end('auth retry failed'); });
+        return;
+      }
+      try { const rh = Object.assign({}, upRes.headers); if (String(rh['content-type'] || '').includes('text/html')) rh['cache-control'] = 'no-store'; res.writeHead(upRes.statusCode, rh); } catch {}
+      upRes.pipe(res);
+    });
+    up.on('error', (e) => { void this.log('upstream error: ' + (e && e.message ? e.message : String(e))); try { res.writeHead(502); } catch {} res.end('bad gateway'); });
+    res.on('close', () => { try { up.destroy(); } catch {} });
+    req.pipe(up);
+  }
+
+  upgrade(req, socket, head) {
+    const headers = this.upstreamHeaders(req);
+    const up = netConnect({ host: '127.0.0.1', port: this.targetPort }, () => {
+      const lines = [req.method + ' ' + req.url + ' HTTP/1.1'];
+      for (const [k, v] of Object.entries(headers)) {
+        if (Array.isArray(v)) { for (const x of v) lines.push(k + ': ' + x); }
+        else if (v !== undefined) lines.push(k + ': ' + v);
+      }
+      up.write(lines.join('\r\n') + '\r\n\r\n');
+      if (head && head.length) up.write(head);
+      socket.pipe(up);
+      up.pipe(socket);
+    });
+    up.on('error', (e) => { void this.log('upgrade upstream error: ' + (e && e.message ? e.message : String(e))); try { socket.destroy(); } catch {} });
+    socket.on('error', () => up.destroy());
+    socket.on('close', () => up.destroy());
+    up.on('close', () => socket.destroy());
   }
 
   scheduleRetry() {
@@ -153,23 +240,15 @@ class TunnelManager {
     const delays = [2, 4, 8, 15];
     const delay = delays[Math.min(this.retry, delays.length - 1)];
     this.retry += 1;
-    void this.log('retry in ' + delay + 's');
-    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.spawn(); }, delay * 1000);
-  }
-
-  stopChild() {
-    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
-    const child = this.child;
-    this.child = null;
-    if (child && !child.killed) {
-      try { child.kill(); } catch {}
-      try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
-    }
+    void this.log('retry listen in ' + delay + 's');
+    this.retryTimer = setTimeout(() => { this.retryTimer = null; if (!this.server) this.start(); }, delay * 1000);
+    if (this.retryTimer.unref) this.retryTimer.unref();
   }
 
   stop() {
     this.stopped = true;
-    this.stopChild();
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+    if (this.server) { try { this.server.close(); } catch {} this.server = null; }
     void this.log('stopped');
   }
 }
@@ -177,44 +256,48 @@ class TunnelManager {
 export function apply(ctx, config) {
   const writeFile = config?.writeFile === true;
   const file = config?.file || process.env.DSHGO_URL_FILE || defaultFile();
-  const sshCfg = config?.ssh || {};
+  const forwardCfg = config?.forward || {};
+  const forwardEnabled = forwardCfg.enabled !== false;
   const webhookFromCfg = config?.webhook || '';
   const secretFromCfg = config?.secret || '';
-  const tunnel = sshCfg.enabled ? new TunnelManager(sshCfg, sshCfg.logFile || defaultSshLog()) : null;
+  const forwarder = forwardEnabled ? new AutoAuthForwarder(forwardCfg, forwardCfg.logFile || defaultForwardLog()) : null;
   let publishedUrl = null;
 
-  const publish = async (url) => {
-    if (!url || url === publishedUrl) return;
-    publishedUrl = url;
-    if (writeFile) { await atomicWrite(file, url); console.log('[dsh-desktop-url-dump] wrote ' + file); }
+  const publish = async (localUrl) => {
+    if (!localUrl || localUrl === publishedUrl) return;
+    publishedUrl = localUrl;
+    let token = '';
+    let localPort = 0;
+    try {
+      const lu = new URL(localUrl);
+      token = lu.searchParams.get('token') ?? '';
+      localPort = Number(lu.port || (lu.protocol === 'https:' ? 443 : 80));
+    } catch (e) {
+      console.error('[dsh-desktop-url-dump] bad url: ' + e.message);
+      return;
+    }
+    if (forwarder && token) forwarder.ensure(localPort, token);
+    const forwardUrl = buildForwardUrl(localUrl, forwardCfg);
+    if (writeFile) { await atomicWrite(file, forwardUrl); console.log('[dsh-desktop-url-dump] wrote ' + file); }
     const saved = await loadNotifyConfig();
     const webhook = webhookFromCfg || process.env.DSHGO_FEISHU_WEBHOOK || saved.webhook || '';
     const secret = secretFromCfg || process.env.DSHGO_FEISHU_SECRET || saved.secret || '';
-    try { await sendFeishu(url, webhook, secret, sshCfg); console.log('[dsh-desktop-url-dump] feishu notified'); }
+    try { await sendFeishu(forwardUrl, token, localUrl, webhook, secret); console.log('[dsh-desktop-url-dump] feishu notified'); }
     catch (e) { console.error('[dsh-desktop-url-dump] feishu failed: ' + e.message); }
-  };
-
-  const syncTunnel = (url) => {
-    if (!tunnel || !url) return;
-    try {
-      const u = new URL(url);
-      const port = u.port || (u.protocol === 'https:' ? '443' : '80');
-      tunnel.ensure(Number(port));
-    } catch (e) { console.error('[dsh-desktop-url-dump] bad url: ' + e.message); }
   };
 
   ctx.on('webserver/entry-url', (baseUrl, entries) => {
     const entry = entries.find((e) => typeof e.url === 'string' && e.url.includes('token='));
-    if (entry) { void publish(entry.url); syncTunnel(entry.url); }
+    if (entry) void publish(entry.url);
   });
 
   const timer = setTimeout(() => {
-    scanUrl().then((url) => { void publish(url); syncTunnel(url); })
+    scanUrl().then((url) => void publish(url))
       .catch((e) => console.error('[dsh-desktop-url-dump] fallback failed: ' + e.message));
   }, 5000);
 
   ctx.effect(() => () => {
     clearTimeout(timer);
-    if (tunnel) tunnel.stop();
+    if (forwarder) forwarder.stop();
   }, 'dsh-desktop-url-dump: cleanup');
 }

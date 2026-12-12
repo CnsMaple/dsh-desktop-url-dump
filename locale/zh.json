@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "桌面 URL 输出",
-    "description": "为桌面 Web GUI 建立 SSH 反向隧道，并把公网与本地端点发送到飞书通知。"
+    "description": "为桌面 Web GUI 在固定本地端口上建立自动登录反代（访问无需 token），并把带 token 的地址发送到飞书通知。"
   }
 }
